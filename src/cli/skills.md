@@ -403,7 +403,9 @@ aster services kill-ports api web 4011
 
 Named ports come from `[dev.ports]` and this worktree's active or crash-left
 dynamic allocation manifests. Explicit numeric ports can be inspected or
-cleared outside an Aster workspace.
+cleared outside an Aster workspace. `kill-ports` also stops the supervisor
+holding those port leases. `services down` and `services daemon stop` still do
+not.
 
 `services ports` reports each supervisor instance separately. Human output
 maps primary ports to service names; JSON includes `active`/`orphaned` status,
