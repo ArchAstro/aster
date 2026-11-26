@@ -31,7 +31,9 @@ pub use port_cleanup::{
     kill_ports, kill_workspace_ports, resolve_port_selection, resolve_workspace_port_selection,
     KillPortsOptions,
 };
-pub use port_report::{format_workspace_ports, workspace_ports_report, WorkspacePortsReport};
+pub use port_report::{
+    format_workspace_ports, unmanaged_allocations, workspace_ports_report, WorkspacePortsReport,
+};
 #[cfg(unix)]
 pub use runner::attach_dashboard;
 pub use runner::{run_dev, DevOptions};

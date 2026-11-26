@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -45,6 +45,25 @@ pub struct ServicePort {
     /// Present when the supervisor published a state file for this service.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_state: Option<ServiceRuntimeState>,
+}
+
+/// Supervisor pids that still hold a port lease but are absent from the daemon's
+/// bundle map. A dead daemon lists no bundles, so every active lease is
+/// unmanaged. Orphaned leases are omitted: their supervisor is already gone.
+pub fn unmanaged_allocations(workspace_root: &Path) -> Result<Vec<u32>> {
+    let managed = list_workspace_bundles(workspace_root)
+        .map_err(|error| anyhow::anyhow!("failed to list daemon-managed service bundles: {error}"))?
+        .into_iter()
+        .map(|bundle| bundle.supervisor_pid)
+        .collect::<BTreeSet<_>>();
+    Ok(workspace_port_allocations(workspace_root)?
+        .into_iter()
+        .filter(|allocation| allocation.status == PortAllocationStatus::Active)
+        .map(|allocation| allocation.supervisor_pid)
+        .filter(|pid| !managed.contains(pid))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
 }
 
 pub fn workspace_ports_report(

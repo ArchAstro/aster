@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use super::port_allocator::{prune_workspace_manifests, workspace_allocated_ports};
+use super::port_allocator::{
+    prune_workspace_manifests, workspace_allocated_ports, workspace_port_allocations,
+    PortAllocationStatus,
+};
 
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 
@@ -99,7 +102,10 @@ pub fn kill_workspace_ports(
     ports: &[u16],
     options: KillPortsOptions,
 ) -> Result<()> {
-    kill_ports(ports, options)?;
+    // Active leases only. An orphaned manifest's supervisor is already gone,
+    // and the listener scan covers its ports. Do not walk parent pids.
+    let supervisors = active_lease_supervisors(workspace_root, ports)?;
+    kill_ports_and_supervisors(ports, &supervisors, options)?;
     if !options.dry_run {
         prune_workspace_manifests(workspace_root)?;
     }
@@ -107,20 +113,39 @@ pub fn kill_workspace_ports(
 }
 
 pub fn kill_ports(ports: &[u16], options: KillPortsOptions) -> Result<()> {
-    let owners = find_owners(ports)?;
-    if owners.is_empty() {
+    kill_ports_and_supervisors(ports, &[], options)
+}
+
+fn kill_ports_and_supervisors(
+    ports: &[u16],
+    supervisors: &[PortOwner],
+    options: KillPortsOptions,
+) -> Result<()> {
+    let listeners = find_owners(ports)?;
+    if listeners.is_empty() && supervisors.is_empty() {
         outln!("No listeners found on {}.", format_ports(ports));
         return Ok(());
     }
 
-    for owner in owners.values() {
+    let action = if options.dry_run {
+        "Would terminate"
+    } else {
+        "Terminating"
+    };
+    for owner in listeners.values() {
         outln!(
-            "{}: process {} ({}) listening on {}",
-            if options.dry_run {
-                "Would terminate"
-            } else {
-                "Terminating"
-            },
+            "{action}: process {} ({}) listening on {}",
+            owner.pid,
+            owner.command,
+            format_ports(&owner.ports.iter().copied().collect::<Vec<_>>())
+        );
+    }
+    for owner in supervisors {
+        if listeners.contains_key(&owner.pid) {
+            continue;
+        }
+        outln!(
+            "{action}: supervisor {} ({}) holding lease for {}",
             owner.pid,
             owner.command,
             format_ports(&owner.ports.iter().copied().collect::<Vec<_>>())
@@ -130,38 +155,124 @@ pub fn kill_ports(ports: &[u16], options: KillPortsOptions) -> Result<()> {
         return Ok(());
     }
 
-    terminate_owners(owners.values(), false)?;
+    // Supervisors first, in the same pass as listeners. Waiting for a child to
+    // die lets the supervisor record Stopped and keep running.
+    signal_holders(supervisors.iter(), listeners.values(), false)?;
     let deadline = Instant::now() + TERMINATE_GRACE;
-    let mut remaining = find_owners(ports)?;
-    while !remaining.is_empty() && Instant::now() < deadline {
+    let (mut remaining_listeners, mut remaining_supervisors) =
+        remaining_holders(ports, supervisors)?;
+    while (!remaining_listeners.is_empty() || !remaining_supervisors.is_empty())
+        && Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(50));
-        remaining = find_owners(ports)?;
+        (remaining_listeners, remaining_supervisors) = remaining_holders(ports, supervisors)?;
     }
-    if !remaining.is_empty() {
-        errln!("Force-killing {} remaining listener(s)...", remaining.len());
-        terminate_owners(remaining.values(), true)?;
+    if !remaining_listeners.is_empty() {
+        errln!(
+            "Force-killing {} remaining listener(s)...",
+            remaining_listeners.len()
+        );
+    }
+    if !remaining_supervisors.is_empty() {
+        errln!(
+            "Force-killing {} remaining supervisor(s)...",
+            remaining_supervisors.len()
+        );
+    }
+    if !remaining_listeners.is_empty() || !remaining_supervisors.is_empty() {
+        signal_holders(
+            remaining_supervisors.iter(),
+            remaining_listeners.values(),
+            true,
+        )?;
     }
 
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        let remaining = find_owners(ports)?;
-        if remaining.is_empty() {
+        let (remaining, supervisors_left) = remaining_holders(ports, supervisors)?;
+        if remaining.is_empty() && supervisors_left.is_empty() {
             outln!("Cleared {}.", format_ports(ports));
             return Ok(());
         }
         if Instant::now() >= deadline {
-            let pids = remaining
-                .values()
+            if !remaining.is_empty() {
+                let pids = remaining
+                    .values()
+                    .map(|owner| owner.pid.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "ports still occupied after cleanup: {} (listener PIDs: {pids})",
+                    format_ports(ports)
+                );
+            }
+            let pids = supervisors_left
+                .iter()
                 .map(|owner| owner.pid.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            bail!(
-                "ports still occupied after cleanup: {} (listener PIDs: {pids})",
-                format_ports(ports)
-            );
+            bail!("supervisor still running after cleanup (PIDs: {pids})");
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Active supervisors whose recorded ports intersect `ports`.
+fn active_lease_supervisors(workspace_root: &Path, ports: &[u16]) -> Result<Vec<PortOwner>> {
+    let selected = ports.iter().copied().collect::<BTreeSet<_>>();
+    let mut by_pid = BTreeMap::<u32, PortOwner>::new();
+    for allocation in workspace_port_allocations(workspace_root)? {
+        if allocation.status != PortAllocationStatus::Active {
+            continue;
+        }
+        let held = allocation
+            .ports
+            .values()
+            .copied()
+            .filter(|port| selected.contains(port))
+            .collect::<BTreeSet<_>>();
+        if held.is_empty() {
+            continue;
+        }
+        let owner = by_pid
+            .entry(allocation.supervisor_pid)
+            .or_insert_with(|| PortOwner {
+                pid: allocation.supervisor_pid,
+                command: process_command(allocation.supervisor_pid),
+                ports: BTreeSet::new(),
+            });
+        owner.ports.extend(held);
+    }
+    Ok(by_pid.into_values().collect())
+}
+
+fn signal_holders<'a>(
+    supervisors: impl Iterator<Item = &'a PortOwner>,
+    listeners: impl Iterator<Item = &'a PortOwner>,
+    force: bool,
+) -> Result<()> {
+    // Always reach the listeners. A supervisor that rejects a graceful kill
+    // must not skip them; the force pass retries that supervisor.
+    let supervisors = terminate_owners(supervisors, force);
+    let listeners = terminate_owners(listeners, force);
+    if force {
+        supervisors.and(listeners)
+    } else {
+        listeners
+    }
+}
+
+fn remaining_holders(
+    ports: &[u16],
+    supervisors: &[PortOwner],
+) -> Result<(BTreeMap<u32, PortOwner>, Vec<PortOwner>)> {
+    let listeners = find_owners(ports)?;
+    let supervisors = supervisors
+        .iter()
+        .filter(|owner| process_alive(owner.pid))
+        .cloned()
+        .collect();
+    Ok((listeners, supervisors))
 }
 
 fn format_ports(ports: &[u16]) -> String {
@@ -352,6 +463,15 @@ fn terminate_owners<'a>(owners: impl Iterator<Item = &'a PortOwner>, force: bool
     Ok(())
 }
 
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let Ok(target) = i32::try_from(pid) else {
+        return false;
+    };
+    let result = unsafe { libc::kill(target, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 #[cfg(windows)]
 fn terminate_owners<'a>(owners: impl Iterator<Item = &'a PortOwner>, force: bool) -> Result<()> {
     for owner in owners {
@@ -362,6 +482,9 @@ fn terminate_owners<'a>(owners: impl Iterator<Item = &'a PortOwner>, force: bool
         }
         let output = command.output().context("failed to run taskkill")?;
         if !output.status.success() {
+            if taskkill_missing(&output) {
+                continue;
+            }
             bail!(
                 "taskkill failed for PID {}: {}",
                 owner.pid,
@@ -370,6 +493,34 @@ fn terminate_owners<'a>(owners: impl Iterator<Item = &'a PortOwner>, force: bool
         }
     }
     Ok(())
+}
+
+/// taskkill reports a dead pid as failure. That is the Windows ESRCH.
+#[cfg(windows)]
+fn taskkill_missing(output: &std::process::Output) -> bool {
+    let text = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let text = text.to_ascii_lowercase();
+    text.contains("not found") || text.contains("no running instance")
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split(',')
+        .any(|field| field.trim().trim_matches('"') == pid.to_string())
 }
 
 #[cfg(test)]

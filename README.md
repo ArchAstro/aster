@@ -2047,7 +2047,8 @@ The command sends a graceful termination request to each listener, waits
 briefly, then force-kills listeners that still hold a selected port. It targets
 only processes that own the selected listening ports. An explicit numeric port
 need not appear in `aster.toml` and can be cleaned from outside an Aster
-workspace.
+workspace. `kill-ports` also stops the supervisor holding those port leases.
+`services down` and `services daemon stop` still do not.
 
 Run `scripts/test-dynamic-service-ports` for a standalone lifecycle smoke test.
 It builds Aster, creates a temporary Git workspace with three dynamic services,

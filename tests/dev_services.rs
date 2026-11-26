@@ -2988,6 +2988,243 @@ fn daemon_cli_isolates_worktrees_and_supports_global_stop() {
     });
 }
 
+fn parent_pid(pid: u32) -> u32 {
+    let output = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ps failed for {pid}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| panic!("ppid for {pid} was not a pid: {error}"))
+}
+
+fn process_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+fn unmanaged_supervisor_hint(pid: u32) -> String {
+    format!(
+        "1 active service allocation(s) are not managed by the daemon (supervisor pid {pid}); run 'aster services kill-ports' to stop them"
+    )
+}
+
+/// SIGKILLs a supervisor left behind when a test fails before `kill-ports`.
+struct SignalOnDrop(u32);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        if self.0 == 0 || !process_alive(self.0) {
+            return;
+        }
+        let target = if is_process_group_leader(self.0) {
+            -(self.0 as i32)
+        } else {
+            self.0 as i32
+        };
+        unsafe {
+            libc::kill(target, libc::SIGKILL);
+        }
+    }
+}
+
+#[test]
+fn services_down_flags_supervisor_orphaned_by_daemon_sigkill() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let other = temp.path().join("other");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let other_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let other_port = other_listener.local_addr().unwrap().port();
+    write_daemon_workspace(&root, port, None);
+    write_daemon_workspace(&other, other_port, None);
+    drop((listener, other_listener));
+    let mut guard = DaemonCliGuard {
+        runtime_dir: temp.path().join("runtime"),
+        lease_dir: temp.path().join("leases"),
+        cwd: root.clone(),
+    };
+
+    let idle = guard.command().args(["services", "down"]).output().unwrap();
+    assert!(
+        idle.status.success(),
+        "idle down failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&idle.stdout),
+        String::from_utf8_lossy(&idle.stderr)
+    );
+    assert!(String::from_utf8_lossy(&idle.stdout)
+        .contains("Stopped 0 daemon-managed service bundles in this worktree."));
+    assert!(!String::from_utf8_lossy(&idle.stderr).contains("kill-ports"));
+
+    let up = guard
+        .command()
+        .args(["services", "up", "--daemon", "--no-watch"])
+        .output()
+        .unwrap();
+    assert!(
+        up.status.success(),
+        "services up failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&up.stdout),
+        String::from_utf8_lossy(&up.stderr)
+    );
+    wait_until(Duration::from_secs(20), || {
+        TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+
+    let listed = guard
+        .command()
+        .args(["--json", "services", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "list before sigkill failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let supervisor_pid = listed["bundles"][0]["supervisor_pid"].as_u64().unwrap() as u32;
+    let mut supervisor_cleanup = SignalOnDrop(supervisor_pid);
+    let daemon_pid = parent_pid(supervisor_pid);
+    assert_eq!(
+        fs::read_to_string(guard.runtime_dir.join("daemon.pid"))
+            .unwrap()
+            .trim(),
+        daemon_pid.to_string(),
+        "daemon.pid was not the supervisor's parent"
+    );
+
+    unsafe {
+        libc::kill(daemon_pid as i32, libc::SIGKILL);
+    }
+    wait_until(Duration::from_secs(5), || !process_alive(daemon_pid));
+    assert!(
+        process_alive(supervisor_pid),
+        "supervisor died with the daemon"
+    );
+    assert_ne!(parent_pid(supervisor_pid), daemon_pid);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+    let hint = unmanaged_supervisor_hint(supervisor_pid);
+    let list = guard.command().args(["services", "list"]).output().unwrap();
+    assert!(
+        list.status.success(),
+        "list after sigkill failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert!(String::from_utf8_lossy(&list.stdout)
+        .contains("No daemon-managed service bundles found for this worktree."));
+    assert!(
+        String::from_utf8_lossy(&list.stderr).contains(&hint),
+        "list stderr:\n{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert!(process_alive(supervisor_pid));
+
+    let down = guard.command().args(["services", "down"]).output().unwrap();
+    assert_eq!(down.status.code(), Some(1), "{down:?}");
+    assert!(String::from_utf8_lossy(&down.stdout)
+        .contains("Stopped 0 daemon-managed service bundles in this worktree."));
+    assert!(
+        String::from_utf8_lossy(&down.stderr).contains(&hint),
+        "down stderr:\n{}",
+        String::from_utf8_lossy(&down.stderr)
+    );
+    assert!(
+        process_alive(supervisor_pid),
+        "services down signaled the unmanaged supervisor"
+    );
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+    let stop = guard
+        .command()
+        .args(["services", "daemon", "stop"])
+        .output()
+        .unwrap();
+    assert_eq!(stop.status.code(), Some(1), "{stop:?}");
+    assert!(
+        String::from_utf8_lossy(&stop.stdout).contains("Stopped 0 daemon-managed service bundles.")
+    );
+    assert!(
+        String::from_utf8_lossy(&stop.stderr).contains(&hint),
+        "daemon stop stderr:\n{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(
+        process_alive(supervisor_pid),
+        "services daemon stop signaled the unmanaged supervisor"
+    );
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+    guard.cwd.clone_from(&other);
+    let other_down = guard.command().args(["services", "down"]).output().unwrap();
+    assert!(
+        other_down.status.success(),
+        "other worktree down failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&other_down.stdout),
+        String::from_utf8_lossy(&other_down.stderr)
+    );
+    assert!(String::from_utf8_lossy(&other_down.stdout)
+        .contains("Stopped 0 daemon-managed service bundles in this worktree."));
+    assert!(!String::from_utf8_lossy(&other_down.stderr).contains("kill-ports"));
+    assert!(process_alive(supervisor_pid));
+
+    guard.cwd.clone_from(&root);
+    let preview = guard
+        .command()
+        .args(["services", "kill-ports", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "dry-run failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&preview.stdout),
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let preview_stdout = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        preview_stdout.contains(&format!("supervisor {supervisor_pid}")),
+        "dry-run did not name the supervisor:\n{preview_stdout}"
+    );
+    assert!(process_alive(supervisor_pid));
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+    let cleanup = guard
+        .command()
+        .args(["services", "kill-ports"])
+        .output()
+        .unwrap();
+    assert!(
+        cleanup.status.success(),
+        "kill-ports failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cleanup.stdout),
+        String::from_utf8_lossy(&cleanup.stderr)
+    );
+    wait_until(Duration::from_secs(5), || {
+        !process_alive(supervisor_pid)
+            && TcpStream::connect(("127.0.0.1", port)).is_err()
+            && allocation_manifest_count(&guard.lease_dir) == 0
+    });
+    supervisor_cleanup.0 = 0;
+
+    let again = guard.command().args(["services", "down"]).output().unwrap();
+    assert!(
+        again.status.success(),
+        "down after kill-ports failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&again.stdout),
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert!(String::from_utf8_lossy(&again.stdout)
+        .contains("Stopped 0 daemon-managed service bundles in this worktree."));
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("kill-ports"));
+}
+
 #[test]
 fn daemon_rejects_retired_workspace_while_launch_waits_for_startup() {
     let temp = tempfile::tempdir().unwrap();

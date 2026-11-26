@@ -166,6 +166,38 @@ fn next_libgit2_suffix(message: &str) -> Option<usize> {
     }
 }
 
+fn unmanaged_allocation_hint(workspace_root: &Path) -> Result<Option<String>> {
+    let pids = aster::dev::unmanaged_allocations(workspace_root)?;
+    if pids.is_empty() {
+        return Ok(None);
+    }
+    let listed = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count = pids.len();
+    Ok(Some(format!(
+        "{count} active service allocation(s) are not managed by the daemon (supervisor pid {listed}); run 'aster services kill-ports' to stop them"
+    )))
+}
+
+/// Names live supervisors the daemon no longer owns. Does not signal them.
+fn reject_unmanaged_allocations(workspace_root: &Path) -> Result<()> {
+    if let Some(hint) = unmanaged_allocation_hint(workspace_root)? {
+        errln!("{hint}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn warn_unmanaged_allocations(workspace_root: &Path) -> Result<()> {
+    if let Some(hint) = unmanaged_allocation_hint(workspace_root)? {
+        errln!("{hint}");
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let argv: Vec<String> = env::args().skip(1).collect();
     // Before clap: `aster help <name>`, and `aster target <name> --help`/`-h`
@@ -309,6 +341,9 @@ fn run() -> Result<()> {
                         if stopped.len() == 1 { "" } else { "s" }
                     );
                 }
+                if let Some(workspace_root) = find_workspace_root(&cwd) {
+                    reject_unmanaged_allocations(&workspace_root)?;
+                }
                 Ok(())
             }
             ServicesDaemonCommands::Serve => {
@@ -379,6 +414,7 @@ fn run() -> Result<()> {
                         aster::dev::format_service_bundles(&report, &workspace_config.dev)
                     );
                 }
+                warn_unmanaged_allocations(&workspace_root)?;
                 return Ok(());
             }
             ServicesCommands::Down { group } => {
@@ -393,6 +429,7 @@ fn run() -> Result<()> {
                         if stopped.len() == 1 { "" } else { "s" }
                     );
                 }
+                reject_unmanaged_allocations(&workspace_root)?;
                 return Ok(());
             }
             ServicesCommands::Up {
