@@ -169,8 +169,13 @@ cache = { enabled = false }
     )
     .unwrap();
 
+    // Host admission is shared (capacity 4). A full suite can hold every slot
+    // longer than this startup deadline, so the target never writes child.pid.
+    // A private directory admits this run immediately.
+    let execution = TempDir::new().unwrap();
     let mut aster = Command::new(env!("CARGO_BIN_EXE_aster"))
         .current_dir(tmp.path())
+        .env("ASTER_EXECUTION_DIR", execution.path())
         .args(["run", "//app:long"])
         .spawn()
         .unwrap();
@@ -229,8 +234,12 @@ cache = { enabled = false }
     )
     .unwrap();
 
+    // Same shared host admission as the process-group test: without a private
+    // directory the 5s startup deadline can expire before `long` is admitted.
+    let execution = TempDir::new().unwrap();
     let mut aster = Command::new(env!("CARGO_BIN_EXE_aster"))
         .current_dir(tmp.path())
+        .env("ASTER_EXECUTION_DIR", execution.path())
         .args(["run", "//app:after"])
         .spawn()
         .unwrap();
