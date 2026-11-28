@@ -533,37 +533,31 @@ fn buildable_tests(
     tests: &[RelatedTest],
 ) -> Result<Option<Vec<RelatedTest>>> {
     let dirs: std::collections::BTreeSet<String> = tests.iter().map(GoTest::package_dir).collect();
-    let mut command = std::process::Command::new(go_test.program());
-    command
-        .arg("list")
-        .args(go_test.build_context_flags())
-        // `-find` reads each package's files without resolving its imports;
-        // `-e` describes a package that does not build instead of failing.
-        .args(["-find", "-e", "-json"])
-        .args(dirs.iter().map(|dir| {
-            if dir == "." {
-                ".".to_string()
-            } else {
-                format!("./{dir}")
-            }
-        }))
-        .envs(go_test.environment())
-        // Which files build never depends on downloads, and planning must
-        // not fetch modules (`-find` still does when go.sum lists them).
-        .env("GOPROXY", "off")
-        .current_dir(project_dir)
-        .stdin(std::process::Stdio::null());
-    let output = match command.output() {
+    let output = match run_go_list(go_test.program(), project_dir, go_test, &dirs) {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("failed to run go list"),
     };
-    if !output.status.success() {
-        return Err(anyhow!(
-            "go list failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
+    let output = if output.status.success() {
+        output
+    } else {
+        // A shim reads the selected version from its current directory. `go
+        // version` can succeed here while `go list` in the module fails.
+        // Retry once with the binary that manager resolves from this process's
+        // directory. The rendered `go test` command stays the one the user wrote.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match unselected_shim(&stderr).and_then(resolved_shim_go) {
+            Some(program) => match run_go_list(&program, project_dir, go_test, &dirs) {
+                Ok(retry) if retry.status.success() => retry,
+                Ok(retry) => return Err(go_list_failed(&retry.stderr)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(go_list_failed(&output.stderr));
+                }
+                Err(error) => return Err(error).context("failed to run go list"),
+            },
+            None => return Err(go_list_failed(&output.stderr)),
+        }
+    };
     let root = project_dir
         .canonicalize()
         .unwrap_or_else(|_| project_dir.to_path_buf());
@@ -602,6 +596,85 @@ fn buildable_tests(
             .cloned()
             .collect(),
     ))
+}
+
+/// Which version manager printed an unselected-shim diagnostic.
+#[derive(Debug, PartialEq, Eq)]
+enum UnselectedShim {
+    Mise,
+    Asdf,
+}
+
+/// `Some` when `stderr` has an unselected-shim diagnostic as its own line.
+///
+/// A longer line that merely contains the sentence is not a shim failure.
+/// `go list` prints module-path errors that way, and those stay failures.
+fn unselected_shim(stderr: &str) -> Option<UnselectedShim> {
+    for line in stderr.lines() {
+        match line.trim() {
+            "mise ERROR No version is set for shim: go" => return Some(UnselectedShim::Mise),
+            "No version is set for command go" => return Some(UnselectedShim::Asdf),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The real `go` selected for this process's directory.
+///
+/// `mise which` and `asdf which` read the version from their current
+/// directory. The probe's module has none, so this must not change directory:
+/// the process cwd is where `go version` already succeeded. Do not parse
+/// `go env GOROOT`.
+fn resolved_shim_go(shim: UnselectedShim) -> Option<PathBuf> {
+    let manager = match shim {
+        UnselectedShim::Mise => "mise",
+        UnselectedShim::Asdf => "asdf",
+    };
+    let output = std::process::Command::new(manager)
+        .args(["which", "go"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout);
+    let path = path.lines().find(|line| !line.trim().is_empty())?.trim();
+    Some(PathBuf::from(path))
+}
+
+fn go_list_failed(stderr: &[u8]) -> anyhow::Error {
+    anyhow!("go list failed: {}", String::from_utf8_lossy(stderr).trim())
+}
+
+/// `go list` for `dirs`, with the command's build context and no downloads.
+fn run_go_list(
+    program: impl AsRef<std::ffi::OsStr>,
+    project_dir: &Path,
+    go_test: &GoTest,
+    dirs: &std::collections::BTreeSet<String>,
+) -> std::io::Result<std::process::Output> {
+    std::process::Command::new(program)
+        .arg("list")
+        .args(go_test.build_context_flags())
+        // `-find` reads each package's files without resolving its imports;
+        // `-e` describes a package that does not build instead of failing.
+        .args(["-find", "-e", "-json"])
+        .args(dirs.iter().map(|dir| {
+            if dir == "." {
+                ".".to_string()
+            } else {
+                format!("./{dir}")
+            }
+        }))
+        .envs(go_test.environment())
+        // Which files build never depends on downloads, and planning must
+        // not fetch modules (`-find` still does when go.sum lists them).
+        .env("GOPROXY", "off")
+        .current_dir(project_dir)
+        .stdin(std::process::Stdio::null())
+        .output()
 }
 
 /// Path after the `-o` flag of a `go build` invocation in `command`.
@@ -847,6 +920,29 @@ mod tests {
                 Some(FilesListPlan::Full)
             );
         }
+    }
+
+    #[test]
+    fn a_module_path_error_is_not_an_unselected_shim() {
+        // `go list` prints this as one longer line. Containing the shim
+        // sentence does not make it a shim failure.
+        let module_path = "go: malformed module path \"example.com/mise ERROR No version is set for shim: go\": invalid char ' '";
+        let import_path = "malformed import path \"example.com/No version is set for command go\": invalid char ' '";
+        assert_eq!(unselected_shim(module_path), None);
+        assert_eq!(unselected_shim(import_path), None);
+        assert_eq!(
+            unselected_shim(&format!("{module_path}\n{import_path}\n")),
+            None
+        );
+        // The diagnostic counts only as its own line, as the shim prints it.
+        assert_eq!(
+            unselected_shim("mise ERROR No version is set for shim: go\n"),
+            Some(UnselectedShim::Mise)
+        );
+        assert_eq!(
+            unselected_shim("No version is set for command go\n"),
+            Some(UnselectedShim::Asdf)
+        );
     }
 
     /// Every package case of a module, each with one test, and how a
