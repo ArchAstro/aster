@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -1228,4 +1228,182 @@ fn confirm_copy(agent: &ureq::Agent, url: &str, assertion: &str, page: &Reply) -
     assert!(done.location.is_none());
     assert!(!done.body.contains("eyJ"), "no token on the page");
     shown_code(&done.body)
+}
+
+/// `aster srv login` from a shell nothing can type into, as an agent's
+/// shell is: stdin is closed and there is no terminal. Each of the two runs
+/// exits on its own; the person only opens the URL and hands back the code.
+fn agent_login(dir: &Path, server: &str, config_home: &Path, flags: &[&str]) -> Output {
+    aster(dir)
+        .args(["srv", "login"])
+        .args(flags)
+        .env("ASTER_SRV_URL", server)
+        .env("XDG_CONFIG_HOME", config_home)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn aster srv login")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_shell_with_no_stdin_signs_in_with_no_wait_then_code() {
+    let Some(server) = start().await else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("agent");
+    let config_home = root.path().join("agent-config");
+    fs::create_dir_all(&workspace).unwrap();
+    let url = server.url.clone();
+    let assertion = server.iap_assertion(PERSON);
+    let host = url.trim_start_matches("http://").replace(':', "_");
+    let token_dir = config_home.join("aster/cache-tokens");
+    let token_file = token_dir.join(format!("{host}.json"));
+    let pending_file = token_dir.join(format!("{host}.pending"));
+
+    // Phase 1: the agent starts the sign-in. The command prints the URL, the
+    // user code to check, the paste warning and the follow-up command, then
+    // exits 0 without reading stdin. The request waits in a private file.
+    let start = tokio::task::spawn_blocking({
+        let (dir, url, config) = (workspace.clone(), url.clone(), config_home.clone());
+        move || agent_login(&dir, &url, &config, &["--no-wait"])
+    })
+    .await
+    .unwrap();
+    let start_out = String::from_utf8_lossy(&start.stdout).to_string();
+    let start_err = String::from_utf8_lossy(&start.stderr).to_string();
+    assert!(start.status.success(), "{start_out}\n{start_err}");
+    let sign_in_url = start_out
+        .lines()
+        .find(|line| line.starts_with("http"))
+        .expect("the start prints the sign-in URL")
+        .to_string();
+    assert!(
+        sign_in_url.contains("/cli-auth?mode=copy&") && !sign_in_url.contains("port="),
+        "{sign_in_url}"
+    );
+    let user_code = query_value(&sign_in_url, "user_code");
+    for expected in [
+        format!(
+            "Confirm only if the page shows this code: {}-{}",
+            &user_code[..4],
+            &user_code[4..]
+        ),
+        format!("Request id: {}", &query_value(&sign_in_url, "state")[..8]),
+        "Never paste a code someone sent you".to_string(),
+        "aster srv login --code <CODE>".to_string(),
+    ] {
+        assert!(start_out.contains(&expected), "{expected}: {start_out}");
+    }
+    assert!(!token_file.exists(), "nothing is signed in yet");
+    let pending: Value = serde_json::from_str(&fs::read_to_string(&pending_file).unwrap()).unwrap();
+    let verifier = pending["verifier"].as_str().unwrap().to_string();
+    assert!(
+        !start_out.contains(&verifier) && !start_err.contains(&verifier),
+        "the PKCE verifier never leaves the machine"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&pending_file), 0o600);
+        assert_eq!(mode(&token_dir), 0o700);
+    }
+
+    // Phase 2: the person opens the URL behind IAP, checks the user code and
+    // clicks Authorize. The page shows a one-time code, which they hand to
+    // the agent.
+    let code = tokio::task::spawn_blocking({
+        let (url, assertion, sign_in_url) = (url.clone(), assertion.clone(), sign_in_url.clone());
+        move || {
+            let agent = browser();
+            let page = reply(
+                agent
+                    .get(&sign_in_url)
+                    .header("x-goog-iap-jwt-assertion", &assertion)
+                    .call()
+                    .unwrap(),
+            );
+            assert_eq!(page.status, 200, "{}", page.body);
+            assert!(
+                page.body
+                    .contains(&format!("{}-{}", &user_code[..4], &user_code[4..])),
+                "{}",
+                page.body
+            );
+            confirm_copy(&agent, &url, &assertion, &page)
+        }
+    })
+    .await
+    .unwrap();
+
+    // Phase 3: a second, separate run finishes with that code. It trades the
+    // code plus the saved verifier for a token, stores it privately, and
+    // deletes the pending request.
+    let finish = tokio::task::spawn_blocking({
+        let (dir, url, config, code) = (
+            workspace.clone(),
+            url.clone(),
+            config_home.clone(),
+            code.clone(),
+        );
+        move || agent_login(&dir, &url, &config, &["--code", &code])
+    })
+    .await
+    .unwrap();
+    let finish_out = String::from_utf8_lossy(&finish.stdout).to_string();
+    let finish_err = String::from_utf8_lossy(&finish.stderr).to_string();
+    assert!(finish.status.success(), "{finish_out}\n{finish_err}");
+    assert!(
+        finish_out.contains(&format!("Signed in as {PERSON}")),
+        "{finish_out}"
+    );
+    assert!(!pending_file.exists(), "finishing deletes the request");
+    let stored: Value = serde_json::from_str(&fs::read_to_string(&token_file).unwrap()).unwrap();
+    let token = stored["token"].as_str().unwrap().to_string();
+    for text in [&start_out, &start_err, &finish_out, &finish_err] {
+        assert!(!text.contains(&token), "the token must not be printed");
+        assert!(!text.contains(&verifier), "nor the verifier");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&token_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Phase 4: the token is the person's, and the server takes it.
+    let lookup = tokio::task::spawn_blocking({
+        let (url, token) = (url.clone(), token.clone());
+        move || {
+            reply(
+                browser()
+                    .post(format!("{url}/v1/cache/lookup"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .send(json!({"repo": REPO, "keys": ["k"]}).to_string())
+                    .unwrap(),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(lookup.status, 200, "{}", lookup.body);
+
+    // Phase 5: the request was used once. Finishing again, even with the
+    // same code, has nothing to finish and leaves the sign-in alone.
+    let again = tokio::task::spawn_blocking({
+        let (dir, url, config) = (workspace.clone(), url.clone(), config_home.clone());
+        move || agent_login(&dir, &url, &config, &["--code", &code])
+    })
+    .await
+    .unwrap();
+    let again_err = String::from_utf8_lossy(&again.stderr);
+    assert!(!again.status.success());
+    assert!(
+        again_err.contains("run aster srv login --no-wait first"),
+        "{again_err}"
+    );
+    assert!(token_file.exists());
+
+    server.stop().await;
 }

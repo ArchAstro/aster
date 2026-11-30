@@ -2814,18 +2814,53 @@ fn srv_login(no_browser: bool, loopback: bool, output_mode: OutputMode) -> Resul
         &mut std::io::stdin().lock(),
     )?;
     if !quiet {
-        let who = signed_in
-            .email
-            .as_deref()
-            .map(|email| format!(" as {email}"))
-            .unwrap_or_default();
-        let until = chrono::DateTime::from_timestamp(signed_in.expires_at as i64, 0)
-            .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
-            .unwrap_or_else(|| "it expires".to_string());
-        outln!(
-            "Signed in{who}. Token stored at {} until {until}.",
-            signed_in.path.display()
-        );
+        print_signed_in(&signed_in);
+    }
+    Ok(())
+}
+
+fn print_signed_in(signed_in: &aster::cache::SignedIn) {
+    let who = signed_in
+        .email
+        .as_deref()
+        .map(|email| format!(" as {email}"))
+        .unwrap_or_default();
+    let until = chrono::DateTime::from_timestamp(signed_in.expires_at as i64, 0)
+        .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| "it expires".to_string());
+    outln!(
+        "Signed in{who}. Token stored at {} until {until}.",
+        signed_in.path.display()
+    );
+}
+
+/// `aster srv login --no-wait`: print the copy-mode URL, save the request,
+/// and exit. Everything prints even when quiet: the next step needs it.
+fn srv_login_start() -> Result<()> {
+    let server = srv_login_url(None, "login")?;
+    let started = aster::cache::start_login(&server)?;
+    outln!("Open this URL in a browser on any computer and sign in:");
+    outln!("{}", started.url);
+    outln!(
+        "Confirm only if the page shows this code: {}",
+        started.user_code
+    );
+    outln!("Request id: {}", started.request_id);
+    outln!("{}", aster::cache::PASTE_WARNING);
+    outln!(
+        "Then, within {} minutes, finish with the code the page shows:",
+        aster::cache::PENDING_LIFETIME.as_secs() / 60
+    );
+    outln!("  aster srv login --code <CODE>");
+    Ok(())
+}
+
+/// `aster srv login --code CODE`: finish a `--no-wait` sign-in.
+fn srv_login_finish(code: &str, output_mode: OutputMode) -> Result<()> {
+    let server = srv_login_url(None, "login")?;
+    let signed_in = aster::cache::finish_login(&server, code)?;
+    if output_mode != OutputMode::Quiet {
+        print_signed_in(&signed_in);
     }
     Ok(())
 }
@@ -2871,8 +2906,18 @@ fn handle_srv(command: &SrvCommands, output_mode: OutputMode) -> Result<()> {
     use aster::test_results::read::Dataset;
     let (path, target, renamed) = match command {
         SrvCommands::Login {
+            no_wait: true,
+            no_browser: _,
+            loopback: _,
+            code: _,
+        } => return srv_login_start(),
+        SrvCommands::Login {
+            code: Some(code), ..
+        } => return srv_login_finish(code, output_mode),
+        SrvCommands::Login {
             no_browser,
             loopback,
+            ..
         } => return srv_login(*no_browser, *loopback, output_mode),
         SrvCommands::Logout => return srv_logout(),
         SrvCommands::Whoami { url } => return srv_whoami(url.as_deref()),

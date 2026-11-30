@@ -1025,6 +1025,12 @@ pub enum SrvCommands {
     /// SSH_CONNECTION, SSH_CLIENT or SSH_TTY is set, when a Linux shell has
     /// neither DISPLAY nor WAYLAND_DISPLAY, or when the browser fails to
     /// open. `--loopback` forces the browser redirect.
+    ///
+    /// Where nothing can type into the running command (an agent's shell, a
+    /// script), sign in in two runs: `--no-wait` prints the URL, saves the
+    /// request privately next to the token, and exits; after confirming in
+    /// the browser, `--code CODE` finishes with the code the page shows. The
+    /// saved request lasts 10 minutes and is used once.
     Login {
         /// Do not open a browser: print a URL and paste back the code
         #[arg(long)]
@@ -1033,6 +1039,13 @@ pub enum SrvCommands {
         /// print the URL, and forward the port with `ssh -R`)
         #[arg(long)]
         loopback: bool,
+        /// Print the URL, save the request, and exit without asking for the
+        /// code; finish with `aster srv login --code CODE`
+        #[arg(long, conflicts_with_all = ["loopback", "code"])]
+        no_wait: bool,
+        /// Finish a sign-in started with --no-wait, using the code the page shows
+        #[arg(long, value_name = "CODE", conflicts_with_all = ["no_browser", "loopback"])]
+        code: Option<String>,
     },
 
     /// Sign out of aster-srv
@@ -1244,6 +1257,9 @@ mod tests {
             &["aster", "srv", "cache"],
             &["aster", "srv", "test", "id"],
             &["aster", "srv", "login", "--loopback"],
+            &["aster", "srv", "login", "--no-wait"],
+            &["aster", "srv", "login", "--no-browser", "--no-wait"],
+            &["aster", "srv", "login", "--code", "abc"],
             &["aster", "srv", "whoami"],
             &["aster", "cache", "stats", "--repo", "o/r"],
             &["aster", "results", "quarantine"],

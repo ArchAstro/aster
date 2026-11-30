@@ -274,6 +274,35 @@ Signed in as ada@example.com. Token stored at ...
    seconds, like the loopback code; the PKCE verifier stays on the remote
    machine, so the code alone signs nobody in.
 
+### From an agent's shell or a script
+
+An agent's shell (and any script) has no terminal to type the code into: the
+person can see the URL, but nothing can paste into the running command. Sign
+in in two runs instead. Each exits on its own and neither reads stdin:
+
+```console
+$ aster srv login --no-wait
+Open this URL in a browser on any computer and sign in:
+https://aster-srv.example.com/cli-auth?mode=copy&challenge=...&state=...&user_code=K7QM2XWD
+Confirm only if the page shows this code: K7QM-2XWD
+Request id: Xb3kP9aQ
+Only paste a code you got from this browser yourself. ...
+Then, within 10 minutes, finish with the code the page shows:
+  aster srv login --code <CODE>
+$ aster srv login --code <the code the page shows>
+Signed in as ada@example.com. Token stored at ...
+```
+
+`--no-wait` saves the request (the PKCE verifier, the user code and the
+state) as `<server host>.pending` next to the token file, mode 0600 in the
+same 0700 directory, and never prints the verifier. `--code` refuses a
+pending file that other users can read or that is more than 10 minutes old,
+and deletes it before it sends the code, so each request is tried once. A new
+`--no-wait` replaces an unfinished one. The code itself still expires 60
+seconds after **Authorize**.
+
+### Forcing the redirect
+
 `--loopback` forces the browser redirect, for example with
 `ssh -R PORT:127.0.0.1:PORT` forwarding (add `--no-browser` to print the URL
 instead of opening one).
