@@ -16,6 +16,13 @@
 //!    `--no-browser`, or automatically when [`remote_session`] says there
 //!    is probably no usable browser here or the browser fails to open.
 //!    `--loopback` forces the first way.
+//! 3. **Copy in two steps** (`--no-wait`, then `--code`): copy mode for a
+//!    caller with no interactive stdin, such as an agent's shell. The first
+//!    run prints the URL and exits; the second trades the code. Between the
+//!    two the request (verifier, user code, state) waits in a pending file
+//!    next to the token, with the same protections, for at most
+//!    [`PENDING_LIFETIME`]. Finishing deletes it whether or not the server
+//!    accepts the code, so a request is tried once.
 //!
 //! ```text
 //! loopback
@@ -46,7 +53,10 @@
 //!
 //! The token file is `<config>/aster/cache-tokens/<server host>.json`, mode
 //! 0600 in a 0700 directory. Aster refuses to read a token file that other
-//! users can read. The token is never printed or logged. `aster cache
+//! users can read. The token is never printed or logged. A pending
+//! two-step request is `<server host>.pending` in the same directory, written
+//! the same way; it holds the verifier, so Aster refuses and deletes one that
+//! other users can read, and never prints it. `aster cache
 //! logout` deletes the file and has the server refuse every token the
 //! person was issued before.
 
@@ -71,6 +81,13 @@ const EXPIRY_SKEW: Duration = Duration::from_secs(60);
 
 /// How long `aster srv login` waits for the browser to come back.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long a sign-in started with `--no-wait` can be finished with
+/// `--code`. The server's confirmation form is good for ten minutes
+/// (`FORM_SECONDS` in aster-srv) and the code it then shows for one more
+/// (`CODE_SECONDS`); a request older than this is refused before anything
+/// is sent, so the verifier does not sit on disk longer than it can be used.
+pub const PENDING_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// Printed before the paste prompt. A code someone else minted signs this
 /// terminal in as them, and a social-engineering attacker asks for exactly
@@ -174,14 +191,23 @@ fn readable_by_others(path: &Path) -> bool {
 /// Write `token` so only the owner can read it.
 fn store_token(config_dir: &Path, token: &StoredToken) -> Result<PathBuf> {
     let path = token_path(config_dir, &token.server).context("the server URL is not valid")?;
+    let text = serde_json::to_string(token).context("encode the sign-in")?;
+    write_private(config_dir, &path, &text)?;
+    Ok(path)
+}
+
+/// Write `text` to `path` (under `config_dir/cache-tokens`) so only the
+/// owner can read it: mode 0600 in a 0700 directory, or an owner-only ACL.
+fn write_private(config_dir: &Path, path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().expect("token files sit in a directory");
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     set_mode(config_dir, 0o700);
     set_mode(dir, 0o700);
-    let text = serde_json::to_string(token).context("encode the sign-in")?;
-    // Replace through a private temporary file so the token is never
+    // Replace through a private temporary file so the secret is never
     // readable by others, even briefly.
-    let temporary = path.with_extension("json.tmp");
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
     let mut options = OpenOptions::new();
     options.create(true).write(true).truncate(true);
     #[cfg(unix)]
@@ -197,8 +223,8 @@ fn store_token(config_dir: &Path, token: &StoredToken) -> Result<PathBuf> {
     file.write_all(text.as_bytes())
         .with_context(|| format!("cannot write {}", temporary.display()))?;
     drop(file);
-    fs::rename(&temporary, &path).with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(path)
+    fs::rename(&temporary, path).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
 }
 
 /// Windows ignores mode bits, so the file gets an ACL that names only the
@@ -351,12 +377,15 @@ fn login_in(
     input: &mut dyn BufRead,
 ) -> Result<SignedIn> {
     let origin = checked_origin(server_url)?;
-    let verifier = random_token(32)?;
-    let user_code = random_user_code()?;
-    let shown_code = format!("{}-{}", &user_code[..4], &user_code[4..]);
-    let challenge = BASE64URL.encode(Sha256::digest(verifier.as_bytes()));
-    let state = random_token(16)?;
-    let request_id = &state[..8];
+    let request = Request::new()?;
+    let Request {
+        verifier,
+        user_code,
+        state,
+    } = &request;
+    let challenge = request.challenge();
+    let shown_code = request.shown_code();
+    let request_id = request.request_id();
 
     let mut reason = match options.mode {
         LoginMode::Copy => Some(CodeReason::Requested),
@@ -396,16 +425,11 @@ fn login_in(
 
     let (code, port) = match (listener, reason) {
         (Some((listener, port, _)), _) => (
-            wait_for_callback(&listener, &state, options.timeout)?,
+            wait_for_callback(&listener, state, options.timeout)?,
             Some(port),
         ),
         (None, Some(reason)) => {
-            let mut url = format!(
-                "{origin}/cli-auth?mode=copy&challenge={challenge}&state={state}&challenge_method=S256&user_code={user_code}"
-            );
-            if let Some(host) = host_hint() {
-                url.push_str(&format!("&host={host}"));
-            }
+            let url = request.copy_url(&origin);
             announce(&Announcement {
                 url: &url,
                 flow: Flow::Code(reason),
@@ -416,7 +440,19 @@ fn login_in(
         }
         (None, None) => unreachable!("a loopback listener or a copy reason is always set"),
     };
-    let reply = exchange(&origin, &code, &verifier, &user_code, port)?;
+    exchange_and_store(config_dir, origin, &code, verifier, user_code, port)
+}
+
+/// Trade `code` and the verifier for a token, and store it.
+fn exchange_and_store(
+    config_dir: &Path,
+    origin: String,
+    code: &str,
+    verifier: &str,
+    user_code: &str,
+    port: Option<u16>,
+) -> Result<SignedIn> {
+    let reply = exchange(&origin, code, verifier, user_code, port)?;
     let token = StoredToken {
         server: origin,
         token: reply.token,
@@ -429,6 +465,180 @@ fn login_in(
         path,
         expires_at: token.expires_at,
     })
+}
+
+/// The secrets and ids of one sign-in request. `verifier` never leaves this
+/// machine; the server sees only its S256 challenge.
+#[derive(Serialize, Deserialize)]
+struct Request {
+    verifier: String,
+    /// Eight characters, no dash.
+    user_code: String,
+    state: String,
+}
+
+impl Request {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            verifier: random_token(32)?,
+            user_code: random_user_code()?,
+            state: random_token(16)?,
+        })
+    }
+
+    fn challenge(&self) -> String {
+        BASE64URL.encode(Sha256::digest(self.verifier.as_bytes()))
+    }
+
+    /// `ABCD-EFGH`, as the page shows it.
+    fn shown_code(&self) -> String {
+        format!("{}-{}", &self.user_code[..4], &self.user_code[4..])
+    }
+
+    /// The first characters of the state, which the sign-in page shows.
+    fn request_id(&self) -> &str {
+        &self.state[..8]
+    }
+
+    /// The copy-mode sign-in URL: no port, so no listener.
+    fn copy_url(&self, origin: &str) -> String {
+        let mut url = format!(
+            "{origin}/cli-auth?mode=copy&challenge={}&state={}&challenge_method=S256&user_code={}",
+            self.challenge(),
+            self.state,
+            self.user_code
+        );
+        if let Some(host) = host_hint() {
+            url.push_str(&format!("&host={host}"));
+        }
+        url
+    }
+}
+
+/// A copy-mode request saved by `--no-wait` for a later `--code`. Holds the
+/// verifier: never print it, and keep the file private like a token.
+#[derive(Serialize, Deserialize)]
+struct PendingLogin {
+    /// `scheme://host[:port]` the request was made for.
+    server: String,
+    #[serde(flatten)]
+    request: Request,
+    /// Unix seconds.
+    created_at: u64,
+}
+
+/// What `aster srv login --no-wait` printed and saved.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoginStarted {
+    /// Open this in a browser on any computer.
+    pub url: String,
+    /// The first characters of the state, which the sign-in page shows.
+    pub request_id: String,
+    /// `ABCD-EFGH`: confirm only if the page shows this.
+    pub user_code: String,
+    /// The pending request file.
+    pub path: PathBuf,
+}
+
+/// The pending two-step request for `origin`, next to its token file. The
+/// token file always ends in `.json`, so the two never collide.
+fn pending_path(config_dir: &Path, origin: &str) -> Option<PathBuf> {
+    Some(token_path(config_dir, origin)?.with_extension("pending"))
+}
+
+/// Start a copy-mode sign-in that does not wait for the code: save the
+/// request privately and return the URL to open. [`finish_login`] completes
+/// it. A new start replaces an earlier pending request for the same server.
+pub fn start_login(server_url: &str) -> Result<LoginStarted> {
+    let config_dir =
+        config_dir().context("cannot find a config directory; set XDG_CONFIG_HOME or HOME")?;
+    start_login_in(&config_dir, server_url, SystemTime::now())
+}
+
+fn start_login_in(config_dir: &Path, server_url: &str, now: SystemTime) -> Result<LoginStarted> {
+    let origin = checked_origin(server_url)?;
+    let path = pending_path(config_dir, &origin).context("the server URL is not valid")?;
+    let pending = PendingLogin {
+        server: origin.clone(),
+        request: Request::new()?,
+        created_at: unix_seconds(now),
+    };
+    let text = serde_json::to_string(&pending).context("encode the sign-in request")?;
+    write_private(config_dir, &path, &text)?;
+    Ok(LoginStarted {
+        url: pending.request.copy_url(&origin),
+        request_id: pending.request.request_id().to_string(),
+        user_code: pending.request.shown_code(),
+        path,
+    })
+}
+
+/// Finish a sign-in [`start_login`] began, with the code the page showed.
+/// The pending request is deleted before the code is sent, so it is used
+/// once whether or not the server accepts the code.
+pub fn finish_login(server_url: &str, code: &str) -> Result<SignedIn> {
+    let config_dir =
+        config_dir().context("cannot find a config directory; set XDG_CONFIG_HOME or HOME")?;
+    finish_login_in(&config_dir, server_url, code, SystemTime::now())
+}
+
+fn finish_login_in(
+    config_dir: &Path,
+    server_url: &str,
+    code: &str,
+    now: SystemTime,
+) -> Result<SignedIn> {
+    let origin = checked_origin(server_url)?;
+    // A garbled code is caught before the request is used up.
+    let code = check_code(code)?;
+    let path = pending_path(config_dir, &origin).context("the server URL is not valid")?;
+    if !path.exists() {
+        bail!(
+            "no sign-in to {origin} is waiting for a code on this machine; \
+             run aster srv login --no-wait first"
+        );
+    }
+    // Read only a private file, then delete it before anything is sent.
+    let text = (!readable_by_others(&path)).then(|| fs::read_to_string(&path));
+    fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))?;
+    let Some(text) = text else {
+        bail!(
+            "refusing {}: other users could read it, so it was deleted; \
+             run aster srv login --no-wait again",
+            path.display()
+        );
+    };
+    let text = text.with_context(|| format!("cannot read {}", path.display()))?;
+    let pending: PendingLogin = serde_json::from_str(&text)
+        .ok()
+        .filter(|pending: &PendingLogin| pending.server == origin)
+        .context("the pending sign-in request is not valid; run aster srv login --no-wait again")?;
+    let created = UNIX_EPOCH + Duration::from_secs(pending.created_at);
+    // A request from the future (a clock change) is not trusted either.
+    let fresh = now
+        .duration_since(created)
+        .is_ok_and(|age| age <= PENDING_LIFETIME)
+        || created
+            .duration_since(now)
+            .is_ok_and(|ahead| ahead <= EXPIRY_SKEW);
+    if !fresh {
+        bail!(
+            "the sign-in request expired (it lasts {} minutes); run aster srv login --no-wait again",
+            PENDING_LIFETIME.as_secs() / 60
+        );
+    }
+    let Request {
+        verifier,
+        user_code,
+        ..
+    } = &pending.request;
+    exchange_and_store(config_dir, origin, &code, verifier, user_code, None)
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 /// What `aster srv logout` did.
@@ -492,10 +702,15 @@ fn read_pasted_code(input: &mut dyn BufRead) -> Result<String> {
         .take(1024)
         .read_line(&mut line)
         .context("cannot read the code")?;
-    let code = line.trim();
     if read == 0 {
         bail!("no code was entered; run aster srv login again");
     }
+    check_code(&line)
+}
+
+/// A sign-in code as the page shows it: one token, trimmed.
+fn check_code(code: &str) -> Result<String> {
+    let code = code.trim();
     if code.is_empty()
         || code.len() > 128
         || !code
@@ -1154,6 +1369,172 @@ mod tests {
         assert!(out.revoked.is_err());
         assert!(!path.exists(), "the local token is gone either way");
     }
+    #[test]
+    fn a_two_step_sign_in_saves_the_request_then_trades_the_code_once() {
+        let (server, seen) = token_server(
+            r#"{"token":"agent-token","expires_at":1893456000,"email":"ada@example.com"}"#,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("aster");
+        let started = start_login_in(&config, &server, at(1_700_000_000)).unwrap();
+        assert!(
+            started
+                .url
+                .starts_with(&format!("{server}/cli-auth?mode=copy&challenge=")),
+            "{}",
+            started.url
+        );
+        assert!(!started.url.contains("port="), "{}", started.url);
+        let user_code = query_param(&started.url, "user_code");
+        assert_eq!(
+            started.user_code,
+            format!("{}-{}", &user_code[..4], &user_code[4..])
+        );
+        assert_eq!(
+            started.request_id,
+            query_param(&started.url, "state")[..8].to_string()
+        );
+        // The pending file sits next to the token, never in its place.
+        assert_eq!(
+            started.path,
+            token_path(&config, &server)
+                .unwrap()
+                .with_extension("pending")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&started.path), 0o600);
+            assert_eq!(mode(started.path.parent().unwrap()), 0o700);
+        }
+        // A garbled code is refused before the request is used up.
+        let garbled = finish_login_in(&config, &server, "<script>", at(1_700_000_010));
+        assert!(format!("{:#}", garbled.unwrap_err()).contains("not a sign-in code"));
+        assert!(started.path.exists());
+
+        let signed = finish_login_in(&config, &server, " the-code \n", at(1_700_000_060)).unwrap();
+        assert_eq!(signed.email.as_deref(), Some("ada@example.com"));
+        assert!(!started.path.exists(), "finishing deletes the request");
+        let sent = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["code"], "the-code");
+        assert_eq!(sent["user_code"], user_code.as_str());
+        assert!(sent.get("port").is_none(), "{sent}");
+        // The verifier sent is the one whose challenge the URL carried.
+        let challenge = BASE64URL.encode(Sha256::digest(sent["verifier"].as_str().unwrap()));
+        assert_eq!(query_param(&started.url, "challenge"), challenge);
+        assert_eq!(
+            load_token(&config, &server, at(1_700_000_060))
+                .unwrap()
+                .token,
+            "agent-token"
+        );
+        // Used once: a second finish has nothing to finish.
+        let again = finish_login_in(&config, &server, "the-code", at(1_700_000_070));
+        assert!(format!("{:#}", again.unwrap_err()).contains("run aster srv login --no-wait first"));
+    }
+
+    #[test]
+    fn a_refused_code_still_uses_up_the_pending_request() {
+        let (server, _) = token_server("");
+        let dir = tempfile::tempdir().unwrap();
+        let started = start_login_in(dir.path(), &server, at(1_700_000_000)).unwrap();
+        let error = finish_login_in(dir.path(), &server, "code", at(1_700_000_030)).unwrap_err();
+        assert!(format!("{error:#}").contains("refused the sign-in (400)"));
+        assert!(!started.path.exists());
+        assert!(load_token(dir.path(), &server, at(0)).is_none());
+    }
+
+    #[test]
+    fn finishing_with_nothing_started_says_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = finish_login_in(
+            dir.path(),
+            "https://aster-srv.example.com",
+            "code",
+            at(1_700_000_000),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("run aster srv login --no-wait first"),
+            "{error:#}"
+        );
+        assert!(!dir.path().join("cache-tokens").exists());
+    }
+
+    #[test]
+    fn an_expired_or_future_pending_request_is_refused_and_deleted() {
+        // Nothing listens on port 9: had the request been accepted, the
+        // exchange would fail with "cannot reach", not "expired".
+        let server = "http://127.0.0.1:9";
+        let start = 1_700_000_000;
+        let lifetime = PENDING_LIFETIME.as_secs();
+        for now in [start + lifetime + 1, start - 120] {
+            let dir = tempfile::tempdir().unwrap();
+            let started = start_login_in(dir.path(), server, at(start)).unwrap();
+            let error = finish_login_in(dir.path(), server, "code", at(now)).unwrap_err();
+            assert!(format!("{error:#}").contains("expired"), "{now}: {error:#}");
+            assert!(!started.path.exists(), "{now}");
+        }
+        // At the edge of its lifetime it is still tried.
+        let dir = tempfile::tempdir().unwrap();
+        start_login_in(dir.path(), server, at(start)).unwrap();
+        let error = finish_login_in(dir.path(), server, "code", at(start + lifetime)).unwrap_err();
+        assert!(format!("{error:#}").contains("cannot reach"), "{error:#}");
+    }
+
+    #[test]
+    fn a_pending_request_for_another_server_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = start_login_in(dir.path(), "http://127.0.0.1:9", at(0)).unwrap();
+        // Someone rewrote the file to point the verifier elsewhere.
+        let text = fs::read_to_string(&started.path).unwrap();
+        fs::write(
+            &started.path,
+            text.replace("http://127.0.0.1:9", "https://evil.example.com"),
+        )
+        .unwrap();
+        set_mode(&started.path, 0o600);
+        let error = finish_login_in(dir.path(), "http://127.0.0.1:9", "code", at(10)).unwrap_err();
+        assert!(format!("{error:#}").contains("not valid"), "{error:#}");
+        assert!(!started.path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_request_other_users_can_read_is_refused_and_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let server = "http://127.0.0.1:9";
+        for mode in [0o640, 0o604, 0o644, 0o660] {
+            let dir = tempfile::tempdir().unwrap();
+            let started = start_login_in(dir.path(), server, at(0)).unwrap();
+            fs::set_permissions(&started.path, fs::Permissions::from_mode(mode)).unwrap();
+            let error = finish_login_in(dir.path(), server, "code", at(10)).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("other users could read it"),
+                "{mode:o}: {error:#}"
+            );
+            assert!(!started.path.exists(), "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_new_start_replaces_the_pending_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = "https://aster-srv.example.com";
+        let first = start_login_in(dir.path(), server, at(0)).unwrap();
+        let second = start_login_in(dir.path(), server, at(5)).unwrap();
+        assert_eq!(first.path, second.path);
+        assert_ne!(first.url, second.url);
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(&second.path).unwrap()).unwrap();
+        assert_eq!(saved["state"].as_str().unwrap()[..8], second.request_id[..]);
+        assert!(!dir
+            .path()
+            .join("cache-tokens/aster-srv.example.com.json")
+            .exists());
+    }
+
     #[test]
     fn the_paste_prompt_warns_against_a_code_someone_sent() {
         assert!(PASTE_WARNING.contains("Only paste a code you got from this browser yourself"));

@@ -459,7 +459,10 @@ writes it.
 `ASTER_SRV_URL`. It opens your browser, you sign in and confirm only if the
 page shows the code the terminal printed. In a remote shell (SSH, a devbox;
 `--no-browser`, or chosen automatically) it prints a URL and you paste back
-the one-time code the page shows. `aster srv logout` signs out everywhere;
+the one-time code the page shows. With no terminal to paste into (an
+agent's shell, a script), run `aster srv login --no-wait`, show the person
+the printed URL, then run `aster srv login --code <CODE>` with the code the
+page shows them (within 10 minutes). `aster srv logout` signs out everywhere;
 `aster srv whoami` prints the signed-in email and expiry.
 Aster stores a read-only token under
 `$XDG_CONFIG_HOME/aster` (else `~/.config/aster`, mode 0600) until it

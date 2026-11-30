@@ -40,8 +40,9 @@ pub use hasher::{CacheHasher, DependencyHash, EnvInput, HashedFile, KeyMaterial,
 pub use http::{HttpCache, REMOTE_CACHE_TOKEN_ENV, REMOTE_CACHE_URL_ENV};
 pub use local::{LocalStore, PruneStats};
 pub use login::{
-    login, logout, remote_session, stored_token, Announcement, CodeReason, Flow, LoginMode,
-    LoginOptions, SignedIn, SignedOut, LOGIN_TIMEOUT, PASTE_WARNING, SIGNED_OUT_MESSAGE,
+    finish_login, login, logout, remote_session, start_login, stored_token, Announcement,
+    CodeReason, Flow, LoginMode, LoginOptions, LoginStarted, SignedIn, SignedOut, LOGIN_TIMEOUT,
+    PASTE_WARNING, PENDING_LIFETIME, SIGNED_OUT_MESSAGE,
 };
 pub use matcher::TargetInputMatcher;
 pub use outputs::{pack, restore, Packed};
