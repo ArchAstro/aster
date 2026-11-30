@@ -294,12 +294,15 @@ Signed in as ada@example.com. Token stored at ...
 ```
 
 `--no-wait` saves the request (the PKCE verifier, the user code and the
-state) as `<server host>.pending` next to the token file, mode 0600 in the
-same 0700 directory, and never prints the verifier. `--code` refuses a
-pending file that other users can read or that is more than 10 minutes old,
-and deletes it before it sends the code, so each request is tried once. A new
-`--no-wait` replaces an unfinished one. The code itself still expires 60
-seconds after **Authorize**.
+state) as `<server host>.pending` next to the token file, protected the same
+way (mode 0600 in a 0700 directory; on Windows an ACL naming only you), and
+never prints the verifier. `--code` takes the file with an atomic rename,
+deletes it before it sends the code, and refuses a request more than 10
+minutes old, so each request is tried once, even when two runs race. On Unix
+it also refuses a pending file that other users can read. A new `--no-wait`
+replaces an unfinished one; an expired one stays on disk, private, until the
+next `--no-wait` or `--code`. The code itself still expires 60 seconds after
+**Authorize**.
 
 ### Forcing the redirect
 

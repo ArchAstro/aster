@@ -20,9 +20,10 @@
 //!    caller with no interactive stdin, such as an agent's shell. The first
 //!    run prints the URL and exits; the second trades the code. Between the
 //!    two the request (verifier, user code, state) waits in a pending file
-//!    next to the token, with the same protections, for at most
-//!    [`PENDING_LIFETIME`]. Finishing deletes it whether or not the server
-//!    accepts the code, so a request is tried once.
+//!    next to the token, with the same protections; `--code` refuses one
+//!    older than [`PENDING_LIFETIME`]. Finishing claims the file with an
+//!    atomic rename and deletes it whether or not the server accepts the
+//!    code, so a request is tried once.
 //!
 //! ```text
 //! loopback
@@ -55,13 +56,14 @@
 //! 0600 in a 0700 directory. Aster refuses to read a token file that other
 //! users can read. The token is never printed or logged. A pending
 //! two-step request is `<server host>.pending` in the same directory, written
-//! the same way; it holds the verifier, so Aster refuses and deletes one that
-//! other users can read, and never prints it. `aster cache
+//! the same way; it holds the verifier, so Aster never prints it and, on
+//! Unix, refuses and deletes one that other users can read (on Windows the
+//! owner-only ACL set when it is written is the protection). `aster cache
 //! logout` deletes the file and has the server refuse every token the
 //! person was issued before.
 
 use crate::errln;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -83,10 +85,13 @@ const EXPIRY_SKEW: Duration = Duration::from_secs(60);
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// How long a sign-in started with `--no-wait` can be finished with
-/// `--code`. The server's confirmation form is good for ten minutes
-/// (`FORM_SECONDS` in aster-srv) and the code it then shows for one more
-/// (`CODE_SECONDS`); a request older than this is refused before anything
-/// is sent, so the verifier does not sit on disk longer than it can be used.
+/// `--code`; `--code` refuses an older request before anything is sent.
+/// This is Aster's own limit, not the server's: aster-srv's confirmation
+/// form lasts ten minutes from when the page renders (`FORM_SECONDS`) and
+/// its code one minute from Authorize (`CODE_SECONDS`), and ten minutes
+/// leaves a person time to open the page, sign in and confirm. An expired
+/// request stays on disk, private, until the next `--code` or `--no-wait`
+/// for that server replaces or deletes it.
 pub const PENDING_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// Printed before the paste prompt. A code someone else minted signs this
@@ -204,26 +209,21 @@ fn write_private(config_dir: &Path, path: &Path, text: &str) -> Result<()> {
     set_mode(config_dir, 0o700);
     set_mode(dir, 0o700);
     // Replace through a private temporary file so the secret is never
-    // readable by others, even briefly.
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .with_context(|| format!("cannot write {}", temporary.display()))?;
-    set_mode(&temporary, 0o600);
-    restrict_to_owner(&temporary)?;
+    // readable by others, even briefly. The temporary file has a unique name
+    // and is created new (mode 0600 on Unix), so two writers at once never
+    // share or truncate one: the last rename wins with a whole file.
+    let mut file = tempfile::Builder::new()
+        .prefix(".aster-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .with_context(|| format!("cannot write in {}", dir.display()))?;
+    set_mode(file.path(), 0o600);
+    restrict_to_owner(file.path())?;
     file.write_all(text.as_bytes())
-        .with_context(|| format!("cannot write {}", temporary.display()))?;
-    drop(file);
-    fs::rename(&temporary, path).with_context(|| format!("cannot write {}", path.display()))?;
+        .with_context(|| format!("cannot write {}", file.path().display()))?;
+    file.persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("cannot write {}", path.display()))?;
     Ok(())
 }
 
@@ -592,33 +592,19 @@ fn finish_login_in(
     // A garbled code is caught before the request is used up.
     let code = check_code(code)?;
     let path = pending_path(config_dir, &origin).context("the server URL is not valid")?;
-    if !path.exists() {
+    let Some(claimed) = claim_pending(&path)? else {
         bail!(
             "no sign-in to {origin} is waiting for a code on this machine; \
              run aster srv login --no-wait first"
         );
-    }
-    // Read only a private file, then delete it before anything is sent.
-    let text = (!readable_by_others(&path)).then(|| fs::read_to_string(&path));
-    fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))?;
-    let Some(text) = text else {
-        bail!(
-            "refusing {}: other users could read it, so it was deleted; \
-             run aster srv login --no-wait again",
-            path.display()
-        );
     };
-    let text = text.with_context(|| format!("cannot read {}", path.display()))?;
-    let pending: PendingLogin = serde_json::from_str(&text)
-        .ok()
-        .filter(|pending: &PendingLogin| pending.server == origin)
-        .context("the pending sign-in request is not valid; run aster srv login --no-wait again")?;
-    let created = UNIX_EPOCH + Duration::from_secs(pending.created_at);
+    let pending = read_claimed(&claimed, &origin)?;
     // A request from the future (a clock change) is not trusted either.
     let fresh = now
-        .duration_since(created)
+        .duration_since(pending.created)
         .is_ok_and(|age| age <= PENDING_LIFETIME)
-        || created
+        || pending
+            .created
             .duration_since(now)
             .is_ok_and(|ahead| ahead <= EXPIRY_SKEW);
     if !fresh {
@@ -633,6 +619,57 @@ fn finish_login_in(
         ..
     } = &pending.request;
     exchange_and_store(config_dir, origin, &code, verifier, user_code, None)
+}
+
+/// Take the pending request at `path` for this run alone by renaming it to a
+/// unique name; `None` when there is none. A rename is atomic, so two
+/// `--code` runs cannot both take one request, and a `--no-wait` that lands
+/// afterwards writes a fresh `path` that this run never touches.
+fn claim_pending(path: &Path) -> Result<Option<PathBuf>> {
+    let mut claimed = path.as_os_str().to_owned();
+    claimed.push(format!(".{}.claimed", random_token(9)?));
+    let claimed = PathBuf::from(claimed);
+    match fs::rename(path, &claimed) {
+        Ok(()) => Ok(Some(claimed)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot take {}", path.display())),
+    }
+}
+
+/// A claimed request, checked: private, for `origin`, and well formed.
+struct ClaimedLogin {
+    request: Request,
+    created: SystemTime,
+}
+
+/// Read the claimed file and delete it before anything is sent, so a request
+/// is tried once. A file other users can read is deleted unread.
+fn read_claimed(claimed: &Path, origin: &str) -> Result<ClaimedLogin> {
+    let text = (!readable_by_others(claimed)).then(|| fs::read_to_string(claimed));
+    fs::remove_file(claimed).with_context(|| format!("cannot delete {}", claimed.display()))?;
+    let Some(text) = text else {
+        bail!(
+            "refusing the pending sign-in request: other users could read it, so it was \
+             deleted; run aster srv login --no-wait again"
+        );
+    };
+    let invalid = || {
+        anyhow::anyhow!(
+            "the pending sign-in request is not valid; run aster srv login --no-wait again"
+        )
+    };
+    let text = text.map_err(|_| invalid())?;
+    let pending: PendingLogin = serde_json::from_str(&text).map_err(|_| invalid())?;
+    if pending.server != origin {
+        return Err(invalid());
+    }
+    let created = UNIX_EPOCH
+        .checked_add(Duration::from_secs(pending.created_at))
+        .ok_or_else(invalid)?;
+    Ok(ClaimedLogin {
+        request: pending.request,
+        created,
+    })
 }
 
 fn unix_seconds(time: SystemTime) -> u64 {
@@ -1516,6 +1553,105 @@ mod tests {
             );
             assert!(!started.path.exists(), "{mode:o}");
         }
+    }
+
+    /// The challenge a sign-in URL carries.
+    fn url_challenge(url: &str) -> String {
+        query_param(url, "challenge")
+    }
+
+    /// The challenge of the verifier saved at `path`.
+    fn saved_challenge(path: &Path) -> String {
+        let saved: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        BASE64URL.encode(Sha256::digest(saved["verifier"].as_str().unwrap()))
+    }
+
+    #[test]
+    fn a_write_never_shares_a_temporary_file_with_another_writer() {
+        // Another writer's temporary file, mid-write under the name a fixed
+        // scheme would pick, is neither truncated nor renamed into place.
+        let dir = tempfile::tempdir().unwrap();
+        let server = "https://aster-srv.example.com";
+        let pending = pending_path(dir.path(), server).unwrap();
+        fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        let mut other = pending.as_os_str().to_owned();
+        other.push(".tmp");
+        fs::write(&other, "another writer's half-written request").unwrap();
+        let started = start_login_in(dir.path(), server, at(0)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            "another writer's half-written request"
+        );
+        assert_eq!(saved_challenge(&started.path), url_challenge(&started.url));
+        // Nothing of ours is left behind beside the two files.
+        let names: Vec<_> = fs::read_dir(pending.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn concurrent_starts_leave_the_request_of_one_of_them() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path();
+            let starts: Vec<LoginStarted> = std::thread::scope(|scope| {
+                let runs: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            start_login_in(config, "https://aster-srv.example.com", at(0))
+                        })
+                    })
+                    .collect();
+                runs.into_iter()
+                    .map(|run| run.join().unwrap().unwrap())
+                    .collect()
+            });
+            let saved = saved_challenge(&starts[0].path);
+            assert!(
+                starts
+                    .iter()
+                    .any(|start| url_challenge(&start.url) == saved),
+                "the saved verifier belongs to no start"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claimed_request_is_this_runs_alone_and_a_newer_start_survives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = "https://aster-srv.example.com";
+        let first = start_login_in(dir.path(), server, at(0)).unwrap();
+        let claimed = claim_pending(&first.path).unwrap().unwrap();
+        // A second `--code` finds nothing to take, so one request is
+        // exchanged at most once.
+        assert!(claim_pending(&first.path).unwrap().is_none());
+        // A `--no-wait` that lands now writes a new request...
+        let second = start_login_in(dir.path(), server, at(5)).unwrap();
+        // ...and finishing the claimed one reads the first and leaves it.
+        let taken = read_claimed(&claimed, server).unwrap();
+        assert_eq!(
+            BASE64URL.encode(Sha256::digest(taken.request.verifier.as_bytes())),
+            url_challenge(&first.url)
+        );
+        assert!(!claimed.exists());
+        assert_eq!(saved_challenge(&second.path), url_challenge(&second.url));
+    }
+
+    #[test]
+    fn a_creation_time_past_the_clock_range_is_a_bad_request_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = "http://127.0.0.1:9";
+        let started = start_login_in(dir.path(), server, at(0)).unwrap();
+        let mut saved: Value =
+            serde_json::from_str(&fs::read_to_string(&started.path).unwrap()).unwrap();
+        saved["created_at"] = json!(u64::MAX);
+        fs::write(&started.path, saved.to_string()).unwrap();
+        set_mode(&started.path, 0o600);
+        let error = finish_login_in(dir.path(), server, "code", at(10)).unwrap_err();
+        assert!(format!("{error:#}").contains("not valid"), "{error:#}");
+        assert!(!started.path.exists());
     }
 
     #[test]
