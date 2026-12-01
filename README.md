@@ -580,6 +580,13 @@ the last attempt's failures.
 Retries capture results even without `--test-results`; that flag alone decides
 whether a results file is written.
 
+A retry runs a few tests, so it switches coverage off the way a narrowed
+`--related` run does (see "A narrowed run disables coverage" below): a suite's
+coverage thresholds would otherwise fail a retry whose tests all pass. A
+package script that turns coverage on keeps its flags and gets the runner's
+off flag after them (`--coverage.enabled=false` for Vitest, `--coverage=false`
+for Jest). The original run still enforces the thresholds.
+
 A runner behind a program listed in `[affected.related] wrappers` (`mise exec
 go -- bun test`, `scripts/with-rust-toolchain cargo test`) is captured and
 retried too: Aster plans the report and the rerun on the command the wrapper

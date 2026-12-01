@@ -1135,8 +1135,9 @@ fn package_script_walk(project_dir: &Path, command: &str) -> (Vec<String>, Vec<S
 /// Flags that turn coverage on or configure it, for the runners Aster
 /// narrows. Coverage thresholds measure a whole suite, so a run narrowed to a
 /// few files fails them although the full run passes; a narrowed run
-/// disables coverage instead.
-struct CoverageFlags {
+/// disables coverage instead. A `--retry-failed` rerun is narrowed the same
+/// way, in [`super::test_retry`].
+pub(super) struct CoverageFlags {
     /// A flag starting with one of these is dropped.
     prefixes: &'static [&'static str],
     /// Of those, the ones whose value is the next argument when it is not
@@ -1195,7 +1196,7 @@ const NODE_COVERAGE: CoverageFlags = CoverageFlags {
     off_only_if_present: false,
 };
 
-const PYTEST_COVERAGE: CoverageFlags = CoverageFlags {
+pub(super) const PYTEST_COVERAGE: CoverageFlags = CoverageFlags {
     prefixes: &["--cov"],
     value_flags: &[
         "--cov",
@@ -1208,7 +1209,7 @@ const PYTEST_COVERAGE: CoverageFlags = CoverageFlags {
     off_only_if_present: true,
 };
 
-const MIX_COVERAGE: CoverageFlags = CoverageFlags {
+pub(super) const MIX_COVERAGE: CoverageFlags = CoverageFlags {
     prefixes: &["--cover", "--export-coverage"],
     value_flags: &["--export-coverage"],
     off: None,
@@ -1218,7 +1219,7 @@ const MIX_COVERAGE: CoverageFlags = CoverageFlags {
 impl CoverageFlags {
     /// The indexes of the coverage arguments in `argv` from `from`, and the
     /// flags to add.
-    fn edit(&self, argv: &Argv, from: usize) -> (Vec<usize>, Vec<String>) {
+    pub(super) fn edit(&self, argv: &Argv, from: usize) -> (Vec<usize>, Vec<String>) {
         let mut drop = Vec::new();
         let mut i = from;
         while i < argv.parts.len() {
@@ -1246,7 +1247,7 @@ impl CoverageFlags {
 }
 
 /// The coverage flags of the JavaScript runner `argv` runs.
-fn js_coverage(argv: &Argv) -> &'static CoverageFlags {
+pub(super) fn js_coverage(argv: &Argv) -> &'static CoverageFlags {
     let names: Vec<&str> = argv.parts[argv.program..]
         .iter()
         .filter_map(|p| Path::new(p).file_name().and_then(|n| n.to_str()))

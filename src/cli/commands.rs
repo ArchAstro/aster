@@ -134,7 +134,9 @@ pub struct Cli {
     /// attempt. A target whose failing tests all pass on a retry reports
     /// PASS marked flaky, and is not cached. Runners that cannot select
     /// single tests (Gradle, Maven) and failures that are not tests (crashes,
-    /// compile errors, signals) are not retried. A target's `retry_setup`
+    /// compile errors, signals) are not retried. A retry switches coverage
+    /// off, so suite-wide coverage thresholds cannot fail it; the original
+    /// run still enforces them. A target's `retry_setup`
     /// command runs before each retry. Bare `--retry-failed` means 1;
     /// ASTER_RETRY_FAILED=N does the same. Results are captured for the
     /// retries even without --test-results, which alone decides whether a

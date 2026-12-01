@@ -12,14 +12,19 @@
 //! `--max-failures`, `go test -failfast`, `cargo test` without
 //! `--no-fail-fast`) is not retried: the tests it never reached are unknown.
 //!
+//! A retry runs a few tests, so coverage thresholds that measure the whole
+//! suite would fail it although those tests pass. Each rerun drops the
+//! runner's coverage flags and switches coverage off, as a `--related` run
+//! does; the full run still enforces the thresholds.
+//!
 //! Gradle and Maven are not retried.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::related_tests::{
-    js_runner, js_script, Argv, Delegated, Wrappers, GO_VALUE_FLAGS, JS_VALUE_FLAGS,
-    PYTEST_VALUE_FLAGS,
+    js_coverage, js_runner, js_script, Argv, Delegated, Wrappers, GO_VALUE_FLAGS, JS_VALUE_FLAGS,
+    MIX_COVERAGE, PYTEST_COVERAGE, PYTEST_VALUE_FLAGS,
 };
 use super::test_reports::{js_runner_kind, JsRunner};
 use crate::test_results::TestCase;
@@ -222,7 +227,10 @@ fn mix(command: &str, failures: &[&TestCase]) -> Option<Vec<String>> {
         false,
     ));
     drop.extend((0..argv.program).filter(|&i| argv.parts[i].starts_with("MIX_TEST_PARTITION=")));
-    Some(vec![argv.render(&drop, &files)])
+    let (coverage, mut add) = MIX_COVERAGE.edit(&argv, test + 1);
+    drop.extend(coverage);
+    add.splice(0..0, files);
+    Some(vec![argv.render(&drop, &add)])
 }
 
 /// `go test`: `-run` per package. A subtest is anchored level by level
@@ -345,7 +353,9 @@ fn pytest(working_dir: &Path, command: &str, failures: &[&TestCase]) -> Option<V
         }
     }
     ids.sort();
-    let drop: Vec<usize> = argv
+    let (coverage, mut add) = PYTEST_COVERAGE.edit(&argv, runner + 1);
+    add.splice(0..0, ids);
+    let mut drop: Vec<usize> = argv
         .positionals(runner + 1, PYTEST_VALUE_FLAGS)
         .into_iter()
         .filter(|&i| {
@@ -353,7 +363,8 @@ fn pytest(working_dir: &Path, command: &str, failures: &[&TestCase]) -> Option<V
             working_dir.join(path).exists()
         })
         .collect();
-    Some(vec![argv.render(&drop, &ids)])
+    drop.extend(coverage);
+    Some(vec![argv.render(&drop, &add)])
 }
 
 fn pytest_node_id(working_dir: &Path, case: &TestCase) -> Option<String> {
@@ -455,9 +466,11 @@ fn js(working_dir: &Path, command: &str, failures: &[&TestCase]) -> Option<Vec<S
     Some(vec![argv.render(&[], &add)])
 }
 
-/// The arguments of `argv` to drop (listed test paths and name patterns)
-/// and those to add to select `failures`. `leading` goes before the added
-/// arguments.
+/// The arguments of `argv` to drop (listed test paths, name patterns and
+/// coverage flags) and those to add to select `failures` with coverage off.
+/// `leading` goes before the added arguments. A package script's call keeps
+/// the script's own coverage flags and gets only the flag that switches
+/// coverage off, which comes after them and wins.
 fn js_selection(
     working_dir: &Path,
     argv: &Argv,
@@ -544,6 +557,9 @@ fn js_selection(
             });
         }
     }
+    let (coverage, off) = js_coverage(argv).edit(argv, argv.program);
+    drop.extend(coverage);
+    add.extend(off);
     Some((drop, add))
 }
 
@@ -795,7 +811,7 @@ mod tests {
         assert_eq!(
             script,
             "vitest run ${FILE:-e2e} --reporter=junit --outputFile.junit=\"${OUT:-/tmp/r.xml}\" \
-             e2e/a.e2e.test.ts -t 'flaky\\sone$'"
+             e2e/a.e2e.test.ts -t 'flaky\\sone$' --coverage.enabled=false"
         );
     }
 
@@ -808,7 +824,10 @@ mod tests {
         ];
         let found = one(dir, "bash -c './node_modules/.bin/vitest run'", &failures);
         let script = shell_words::split(&found).unwrap().pop().unwrap();
-        assert!(script.ends_with("-t '(flaky\\sA$|flaky\\sB$)'"), "{script}");
+        assert!(
+            script.ends_with("-t '(flaky\\sA$|flaky\\sB$)' --coverage.enabled=false"),
+            "{script}"
+        );
         let report_dir = Path::new("/tmp/aster-reports/1");
         let ctx = crate::test_results::ReportContext {
             project_dir: dir,
@@ -943,8 +962,9 @@ mod tests {
         ];
         assert_eq!(
             one(dir, "vitest run --coverage", &failures),
-            "vitest run --coverage src/math.test.ts src/other.test.ts -t \
-             '(math\\sadds\\s\\(1\\+1\\)\\s\\[x\\]\\sreturns\\s2$|top-level\\s\\$\\stest$)'"
+            "vitest run src/math.test.ts src/other.test.ts -t \
+             '(math\\sadds\\s\\(1\\+1\\)\\s\\[x\\]\\sreturns\\s2$|top-level\\s\\$\\stest$)' \
+             --coverage.enabled=false"
         );
         let tmp = TempDir::new().unwrap();
         std::fs::create_dir_all(tmp.path().join("src")).unwrap();
@@ -955,9 +975,83 @@ mod tests {
                 "npx jest -t old src/old.test.ts",
                 &failures[..1]
             ),
-            "npx jest src/math.test.ts -t 'math\\sadds\\s\\(1\\+1\\)\\s\\[x\\]\\sreturns\\s2$'"
+            "npx jest src/math.test.ts -t 'math\\sadds\\s\\(1\\+1\\)\\s\\[x\\]\\sreturns\\s2$' \
+             --coverage=false"
         );
         assert_eq!(build(dir, "vitest run --bail 1", &failures), None);
+    }
+
+    #[test]
+    fn a_retry_switches_coverage_off_so_suite_thresholds_cannot_fail_it() {
+        // firstlanding's archdev web test-ci (Stable run 46739349474): the
+        // flaky test passed on retry, but the rerun kept `--coverage` and the
+        // config's 80% thresholds failed it at 0%.
+        let dir = Path::new("/w");
+        let failures = [failure(Some("src/a.test.tsx"), None, "polls > once")];
+        assert_eq!(
+            one(
+                dir,
+                "vitest run --coverage --config vitest.review-coverage.config.ts \
+                 --coverage.thresholds.lines 80",
+                &failures
+            ),
+            "vitest run --config vitest.review-coverage.config.ts src/a.test.tsx \
+             -t 'polls\\sonce$' --coverage.enabled=false"
+        );
+        assert_eq!(
+            one(dir, "jest --coverage --coverageThreshold '{}'", &failures),
+            "jest src/a.test.tsx -t 'polls\\sonce$' --coverage=false"
+        );
+        // Node and Bun have no flag that turns coverage off; dropping theirs
+        // is enough.
+        let node = [failure(Some("tests/a.test.mjs"), None, "once")];
+        assert_eq!(
+            one(
+                dir,
+                "node --test --experimental-test-coverage --test-coverage-lines=80",
+                &node
+            ),
+            "node --test '--test-name-pattern=(?:^|\\s)once$' tests/a.test.mjs"
+        );
+
+        // A package script keeps its own `--coverage`; the off flag after it
+        // wins.
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts": {"test:coverage": "vitest run --coverage --config c.ts"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            one(tmp.path(), "pnpm run test:coverage", &failures),
+            "pnpm run test:coverage src/a.test.tsx -t 'polls\\sonce$' --coverage.enabled=false"
+        );
+
+        std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
+        std::fs::write(tmp.path().join("tests/test_a.py"), "").unwrap();
+        let py = [failure(
+            Some("tests/test_a.py"),
+            Some("tests.test_a"),
+            "test_x",
+        )];
+        assert_eq!(
+            one(
+                tmp.path(),
+                "pytest --cov=src --cov-fail-under 80 --tb=short",
+                &py
+            ),
+            "pytest --tb=short tests/test_a.py::test_x --no-cov"
+        );
+        assert_eq!(
+            one(tmp.path(), "pytest --tb=short", &py),
+            "pytest --tb=short tests/test_a.py::test_x"
+        );
+
+        let mix = [failure(Some("test/a_test.exs"), None, "test one")];
+        assert_eq!(
+            one(dir, "mix test --cover --export-coverage default", &mix),
+            "mix test test/a_test.exs"
+        );
     }
 
     #[test]
@@ -966,18 +1060,18 @@ mod tests {
         let space = [failure(Some("src/names.test.ts"), None, "with tab")];
         assert_eq!(
             one(dir, "vitest run", &space),
-            "vitest run src/names.test.ts -t 'with\\stab$'"
+            "vitest run src/names.test.ts -t 'with\\stab$' --coverage.enabled=false"
         );
         // A tab or newline in the report name is the same class as a space.
         let tab = [failure(Some("src/names.test.ts"), None, "with\ttab")];
         assert_eq!(
             one(dir, "vitest run", &tab),
-            "vitest run src/names.test.ts -t 'with\\stab$'"
+            "vitest run src/names.test.ts -t 'with\\stab$' --coverage.enabled=false"
         );
         let newline = [failure(Some("src/names.test.ts"), None, "with\nline")];
         assert_eq!(
             one(dir, "vitest run", &newline),
-            "vitest run src/names.test.ts -t 'with\\sline$'"
+            "vitest run src/names.test.ts -t 'with\\sline$' --coverage.enabled=false"
         );
         // Each name stays end-anchored, so a plain space does not select a
         // different test.
@@ -987,7 +1081,7 @@ mod tests {
         ];
         assert_eq!(
             one(dir, "jest", &both),
-            "jest src/names.test.ts -t '(with\\sspace$|with\\stab$)'"
+            "jest src/names.test.ts -t '(with\\sspace$|with\\stab$)' --coverage=false"
         );
         let node = [failure(Some("tests/a.test.mjs"), None, "with tab")];
         assert_eq!(
@@ -1066,7 +1160,7 @@ mod tests {
         )];
         assert_eq!(
             one(dir, "vitest run", &failures),
-            "vitest run src/broken.test.ts"
+            "vitest run src/broken.test.ts --coverage.enabled=false"
         );
     }
 
@@ -1081,15 +1175,15 @@ mod tests {
         let failures = [failure(Some("a.test.ts"), None, "suite > case")];
         assert_eq!(
             one(tmp.path(), "pnpm test", &failures),
-            "pnpm test a.test.ts -t 'suite\\scase$'"
+            "pnpm test a.test.ts -t 'suite\\scase$' --coverage.enabled=false"
         );
         assert_eq!(
             one(tmp.path(), "npm run test", &failures),
-            "npm run test -- a.test.ts -t 'suite\\scase$'"
+            "npm run test -- a.test.ts -t 'suite\\scase$' --coverage.enabled=false"
         );
         assert_eq!(
             one(tmp.path(), "npm test", &failures),
-            "npm test -- a.test.ts -t 'suite\\scase$'"
+            "npm test -- a.test.ts -t 'suite\\scase$' --coverage.enabled=false"
         );
         assert_eq!(build(tmp.path(), "pnpm ci", &failures), None);
     }
